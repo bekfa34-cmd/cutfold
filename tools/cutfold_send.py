@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Send a Claude-started edit to the Cutfold phone app.
+
+  cutfold_send.py edit.json            # build proxies + push to the private inbox repo
+  cutfold_send.py edit.json --dry-run  # build only, print the folder
+  cutfold_send.py --selftest
+
+edit.json (times in seconds; x/y are fractions offset from frame centre):
+  {"name": "Gym recap", "width": 1080, "height": 1920, "notes": "Swap the 3rd clip if you have a better one",
+   "clips":    [{"src": "/abs/a.mov", "trim": 1.2, "dur": 2.5, "speed": 1, "transition": {"type": "fade", "dur": 0.4}}],
+   "overlays": [{"src": "/abs/logo.png", "start": 0, "dur": 3, "scale": 0.3, "x": 0.3, "y": -0.4}],
+   "audio":    [{"src": "/abs/song.m4a", "start": 0, "trim": 12, "dur": 15, "volume": 0.8, "fadeOut": 1}],
+   "texts":    [{"content": "DAY 1", "start": 0, "dur": 2, "y": -0.3}]}
+Anything left out gets the phone app's defaults. Media goes ONLY to the private repo.
+"""
+import json, os, re, shutil, subprocess, sys, tempfile, time
+
+OWNER = os.environ.get('CUTFOLD_OWNER', 'bekfa34-cmd')
+REPO = os.environ.get('CUTFOLD_REPO', 'cutfold-inbox')
+FF = shutil.which('ffmpeg') or '/opt/homebrew/bin/ffmpeg'
+FP = shutil.which('ffprobe') or '/opt/homebrew/bin/ffprobe'
+LIMIT = 95e6  # GitHub rejects files over 100 MB
+IMG = {'.jpg', '.jpeg', '.png', '.heic', '.webp'}
+AUD = {'.mp3', '.m4a', '.wav', '.aac', '.flac', '.ogg'}
+TEXT = dict(size=72, color='#ffffff', stroke='', box='', shadow=True, weight=800,
+            font='Inter, system-ui, -apple-system, sans-serif', x=0, y=0.25, scale=1, rot=0, anim='pop', animOut='fade')
+
+
+def run(*a, **k):
+    return subprocess.run(a, check=True, capture_output=True, text=True, **k).stdout
+
+
+def duration(path):
+    return float(run(FP, '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', path).strip() or 0)
+
+
+def proxy(src, out_base, long_side=1280):
+    """720p H.264/AAC proxy (or jpg / m4a). Returns (filename, type, mime)."""
+    ext = os.path.splitext(src)[1].lower()
+    if ext in IMG:
+        out = out_base + '.jpg'
+        run(FF, '-y', '-v', 'error', '-i', src, '-vf', f"scale='min({long_side},iw)':-2", '-q:v', '3', '-frames:v', '1', out)
+        return out, 'image', 'image/jpeg'
+    if ext in AUD:
+        out = out_base + '.m4a'
+        run(FF, '-y', '-v', 'error', '-i', src, '-vn', '-c:a', 'aac', '-b:a', '192k', out)
+        return out, 'audio', 'audio/mp4'
+    out = out_base + '.mp4'
+    for crf in (23, 28, 33):
+        run(FF, '-y', '-v', 'error', '-i', src, '-vf', f"scale='if(gt(iw,ih),min({long_side},iw),-2)':'if(gt(iw,ih),-2,min({long_side},ih))'",
+            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', str(crf), '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k',
+            '-movflags', '+faststart', out)
+        if os.path.getsize(out) < LIMIT:
+            return out, 'video', 'video/mp4'
+    raise SystemExit(f'{src}: still over 95 MB at 720p. Trim it before sending.')
+
+
+def build(spec, folder):
+    """Make proxies + project.json in folder. Returns the project dict."""
+    keys, media = {}, {}
+    os.makedirs(os.path.join(folder, 'media'), exist_ok=True)
+
+    def key_for(src):
+        src = os.path.abspath(os.path.expanduser(src))
+        if not os.path.exists(src):
+            raise SystemExit(f'missing file: {src}')
+        if src not in keys:
+            k = f'm{len(keys)}'
+            out, typ, mime = proxy(src, os.path.join(folder, 'media', k))
+            keys[src] = k
+            media[k] = {'file': os.path.relpath(out, folder), 'type': typ, 'mime': mime, 'len': 0 if typ == 'image' else duration(out)}
+        return keys[src]
+
+    p = {k: spec[k] for k in ('name', 'width', 'height', 'fps', 'bg', 'filter', 'notes') if k in spec}
+    p.setdefault('name', 'Claude edit')
+    for kind in ('clips', 'overlays', 'audio'):
+        items = []
+        for it in spec.get(kind, []):
+            it = dict(it)
+            k = key_for(it.pop('src'))
+            m = media[k]
+            trim, speed = float(it.get('trim', 0)), float(it.get('speed', 1))
+            avail = 3 if m['type'] == 'image' else max(0.1, (m['len'] - trim) / speed)
+            it['dur'] = min(float(it.get('dur', avail)), avail) if m['type'] != 'image' else float(it.get('dur', 3))
+            it['media'] = k
+            items.append(it)
+        p[kind] = items
+    p['texts'] = [{**TEXT, 'start': 0, 'dur': 2, **t} for t in spec.get('texts', [])]
+    p['media'] = {k: {kk: v[kk] for kk in ('file', 'type', 'mime')} for k, v in media.items()}
+    with open(os.path.join(folder, 'project.json'), 'w') as f:
+        json.dump(p, f, indent=1)
+    return p
+
+
+def slug(name):
+    s = re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')[:40] or 'edit'
+    return f"{s}-{time.strftime('%m%d-%H%M')}"
+
+
+def ensure_repo():
+    try:
+        run('gh', 'repo', 'view', f'{OWNER}/{REPO}', '--json', 'visibility')
+    except subprocess.CalledProcessError:
+        run('gh', 'repo', 'create', f'{OWNER}/{REPO}', '--private', '--description', 'Cutfold handoffs (private)')
+    vis = json.loads(run('gh', 'repo', 'view', f'{OWNER}/{REPO}', '--json', 'visibility'))['visibility']
+    if vis != 'PRIVATE':
+        raise SystemExit(f'{OWNER}/{REPO} is {vis}. Refusing to push personal media to a non-private repo.')
+
+
+def push(folder, branch):
+    ensure_repo()
+    g = lambda *a: run('git', '-C', folder, *a)
+    g('init', '-q', '-b', branch)
+    g('add', '-A')
+    g('-c', 'user.name=Claude', '-c', 'user.email=noreply@anthropic.com', 'commit', '-q', '-m', f'handoff {branch}')
+    g('push', '-q', '-f', f'https://github.com/{OWNER}/{REPO}.git', f'{branch}:{branch}')
+
+
+def selftest():
+    with tempfile.TemporaryDirectory() as d:
+        a = os.path.join(d, 'a.mov')
+        run(FF, '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=1080x1920:r=30:d=3', '-f', 'lavfi', '-i', 'sine=d=3',
+            '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', a)
+        out = os.path.join(d, 'out')
+        p = build({'name': 'T', 'clips': [{'src': a, 'trim': 1, 'dur': 9}, {'src': a, 'speed': 2}], 'texts': [{'content': 'hi'}]}, out)
+        assert p['clips'][0]['media'] == p['clips'][1]['media'] == 'm0', 'same source shares one proxy'
+        assert abs(p['clips'][0]['dur'] - 2) < 0.15, p['clips'][0]['dur']  # clamped to source after trim
+        assert abs(p['clips'][1]['dur'] - 1.5) < 0.15, p['clips'][1]['dur']  # speed 2 halves it
+        assert p['texts'][0]['size'] == 72 and p['texts'][0]['content'] == 'hi'
+        assert 'src' not in p['clips'][0] and p['media']['m0']['type'] == 'video'
+        w, h = run(FP, '-v', 'error', '-select_streams', 'v', '-show_entries', 'stream=width,height', '-of', 'csv=p=0',
+                   os.path.join(out, p['media']['m0']['file'])).strip().split(',')
+        assert (int(w), int(h)) == (720, 1280), (w, h)
+        assert slug('Gym Recap!').startswith('gym-recap-')
+    print('selftest ok')
+
+
+if __name__ == '__main__':
+    if '--selftest' in sys.argv:
+        selftest(); sys.exit()
+    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    if not args:
+        sys.exit(__doc__)
+    spec = json.load(open(args[0]))
+    folder = tempfile.mkdtemp(prefix='cutfold-')
+    p = build(spec, folder)
+    branch = 'h/' + slug(p['name'])
+    if '--dry-run' in sys.argv:
+        print(folder); sys.exit()
+    push(folder, branch)
+    shutil.rmtree(folder)
+    print(f'sent {branch}  ({len(p["media"])} media files). Open Cutfold on your phone, then tap it under "From Claude".')
