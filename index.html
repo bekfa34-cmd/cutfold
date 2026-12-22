@@ -22,7 +22,8 @@
     <button class="icon-btn" id="btn-settings" aria-label="Settings">⚙︎</button>
   </header>
   <button id="btn-new" class="new-card"><span class="plus">＋</span><b>New project</b><small>Pick clips from your phone</small></button>
-  <div id="inbox-card" class="inbox-card" hidden>
+  <button id="btn-send" class="new-card alt"><span class="plus">↑</span><b>Send footage to Claude</b><small>Claude makes the edit, you finish it here</small></button>
+  <div id="inbox-card" class="inbox-card">
     <div><b>From Claude</b><small id="inbox-sub">Checking…</small></div>
     <div id="inbox-list"></div>
   </div>
@@ -61,6 +62,7 @@
 <div id="toast" class="toast" hidden></div>
 <input type="file" id="file" accept="video/*,image/*" multiple hidden>
 <input type="file" id="file-audio" accept="audio/*,video/*" hidden>
+<input type="file" id="file-cutfold" hidden>
 <script type="module" src="js/app.js"></script>
 </body>
 </html>

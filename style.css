@@ -12,6 +12,7 @@ input,textarea{-webkit-user-select:text;user-select:text}
 .icon-btn.sm{width:30px;height:30px;font-size:18px}
 .new-card{width:100%;display:grid;grid-template-columns:52px 1fr;grid-template-rows:auto auto;text-align:left;column-gap:12px;padding:16px;border-radius:18px;background:linear-gradient(135deg,var(--pink),var(--plum));box-shadow:0 8px 24px #c1798d33}
 .new-card .plus{grid-row:span 2;width:52px;height:52px;border-radius:14px;background:#ffffff33;display:grid;place-items:center;font-size:28px}
+.new-card.alt{margin-top:12px;background:#ffffff14;box-shadow:none}
 .new-card b{font-size:18px;align-self:end}.new-card small{opacity:.85}
 .inbox-card{margin-top:14px;padding:14px;border-radius:16px;background:var(--panel);border:1px solid var(--line);display:flex;flex-direction:column;gap:10px}
 .inbox-card>div:first-child{display:flex;flex-direction:column}.inbox-card small{color:var(--muted)}

@@ -3,7 +3,7 @@ import { Engine, FILTERS, TRANSITIONS, TEXT_ANIMS, layout, renderText } from './
 import { put, del, all, uid, addMedia, loadMedia, poster, clipDefaults } from './store.js';
 import * as inbox from './inbox.js';
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const $ = s => document.querySelector(s);
 const h = (tag, props = {}, ...kids) => {
   const e = document.createElement(tag);
@@ -102,32 +102,73 @@ function newProject() {
     h('button', { class: 'primary', onclick: () => go(true) }, 'Choose clips'), h('button', { class: 'ghost', onclick: () => go(false) }, 'Start empty'));
 }
 async function refreshInbox() {
-  const sub = $('#inbox-sub'), lst = $('#inbox-list'); $('#inbox-card').hidden = false;
-  if (!inbox.cfg().token) { sub.textContent = 'Get edits Claude starts on your Mac.'; lst.replaceChildren(h('button', { class: 'ghost sm', onclick: settings }, 'Set up')); return; }
+  const sub = $('#inbox-sub'), lst = $('#inbox-list');
+  const file = h('button', { class: 'ghost sm', onclick: openFile }, 'Open a .cutfold file');
+  if (!inbox.cfg().token) { sub.textContent = 'Send footage to Claude and get the edit back here.'; lst.replaceChildren(h('button', { class: 'ghost sm', onclick: settings }, 'Set up'), file); return; }
   sub.textContent = 'Checking…'; lst.replaceChildren();
   try {
-    const l = await inbox.list(), n = l.filter(x => x.isNew).length;
-    sub.textContent = l.length ? `${n} new · ${l.length} total` : 'Nothing yet. Ask Claude to send an edit.';
-    lst.replaceChildren(...l.map(x => h('button', { class: 'inbox-item' + (x.isNew ? ' new' : ''), onclick: () => takeHandoff(x) }, h('span', {}, x.title), h('small', {}, x.isNew ? 'New' : 'Get again'))));
-  } catch (e) { sub.textContent = e.message; lst.replaceChildren(h('button', { class: 'ghost sm', onclick: settings }, 'Settings')); }
+    const [l, sent] = await Promise.all([inbox.list(), inbox.list('r/')]), n = l.filter(x => x.isNew).length;
+    sub.textContent = l.length ? `${n} new · ${l.length} total` : 'No edits back yet.';
+    lst.replaceChildren(...l.map(x => h('button', { class: 'inbox-item' + (x.isNew ? ' new' : ''), onclick: () => takeHandoff(x) }, h('span', {}, x.title), h('small', {}, x.isNew ? 'New' : 'Get again'))),
+      ...sent.map(x => h('button', { class: 'inbox-item', onclick: () => sentMenu(x.name) }, h('span', {}, x.title), h('small', {}, 'Footage sent'))), file);
+  } catch (e) { sub.textContent = e.message; lst.replaceChildren(h('button', { class: 'ghost sm', onclick: settings }, 'Settings'), file); }
 }
-async function takeHandoff(x) {
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !busy && !$('#home').hidden) refreshInbox(); });
+async function runImport(title, job) {
   busy = true; const msg = h('p', {}, 'Starting…');
-  modal(h('h3', {}, `Importing "${x.title}"`), msg, h('p', { class: 'muted' }, 'Keep the app open until it finishes.'));
-  try { const q = await inbox.importHandoff(x, s => msg.textContent = s); busy = false; closeModal(); openEditor(q); }
+  modal(h('h3', {}, `Importing "${title}"`), msg, h('p', { class: 'muted' }, 'Keep the app open until it finishes.'));
+  try { const q = await job(s => msg.textContent = s); busy = false; closeModal(); openEditor(q); }
   catch (e) { busy = false; msg.textContent = 'Failed: ' + e.message; }
+}
+const takeHandoff = x => runImport(x.title, s => inbox.importHandoff(x, s));
+async function openFile() { const [f] = await pick($('#file-cutfold')); if (f) runImport(f.name, s => inbox.importFile(f, s)); }
+function sendFootage() {
+  if (!inbox.cfg().token) { settings(); return; }
+  const job = { kind: 'Short-form', files: [] };
+  const name = h('input', { class: 'field', placeholder: 'Gym day' }), notes = h('textarea', { class: 'field', rows: 4, placeholder: 'What it is, the vibe, what must be in it, how long' });
+  const files = h('div', { class: 'muted sm' }), msg = h('p', { class: 'muted', role: 'status' }), bar = h('i'), send = h('button', { class: 'primary', onclick: go }, 'Send to Claude');
+  const size = () => job.files.reduce((n, f) => n + f.size, 0);
+  const draw = () => {
+    files.replaceChildren(job.files.length ? `${job.files.length} files · ${Math.ceil(size() / 1e6)} MB ` : 'Nothing picked yet.', job.files.length ? h('button', { class: 'ghost sm', onclick: () => { if (!busy) { job.files = []; job.sent = {}; draw(); } } }, 'Clear') : '');
+    send.disabled = !job.files.length;
+  };
+  const add = async input => { const f = await pick(input); if (busy) return; job.files.push(...f); draw(); };
+  async function go() {
+    if (size() > inbox.MAX_SEND) { msg.textContent = 'That is over 2 GB. Send fewer or shorter clips.'; return; }
+    Object.assign(job, { name: name.value.trim() || job.kind, notes: notes.value.trim() });
+    busy = true; send.disabled = true;
+    const lock = await navigator.wakeLock?.request('screen').catch(() => null); // a sleeping phone stops the upload
+    try {
+      const branch = await inbox.sendRaw(job, (f, s) => { bar.style.width = f * 100 + '%'; msg.textContent = s + ' · Keep the app open.'; });
+      busy = false; refreshInbox(); sentMenu(branch);
+    } catch (e) { busy = false; send.disabled = false; send.textContent = 'Try again'; msg.textContent = 'Stopped: ' + e.message + '. Trying again continues where it stopped.'; }
+    finally { lock?.release(); }
+  }
+  draw();
+  modal(h('h3', {}, 'Send footage to Claude'), chips(Object.keys(inbox.KINDS), () => job.kind, v => job.kind = v),
+    h('label', {}, 'Name', name), h('label', {}, 'Notes for Claude', notes),
+    h('button', { class: 'ghost', onclick: () => add($('#file')) }, 'Add clips or photos'), h('button', { class: 'ghost', onclick: () => add($('#file-audio')) }, 'Add a song'),
+    files, h('div', { class: 'bar' }, bar), msg, send, h('button', { class: 'ghost', onclick: () => { if (!busy) closeModal(); } }, 'Cancel'));
+}
+function sentMenu(branch) {
+  const text = h('textarea', { class: 'field', rows: 5, readOnly: true, value: inbox.promptFor(branch) });
+  modal(h('h3', {}, 'Footage sent'), h('p', { class: 'muted' }, 'Paste this into Claude Duet. The edit shows up here under "From Claude" when it is done.'), text,
+    h('button', { class: 'primary', onclick: async () => { try { await navigator.clipboard.writeText(text.value); toast('Copied'); } catch { text.select(); toast('Hold the text to copy it'); } } }, 'Copy message'),
+    h('button', { class: 'danger', onclick: () => confirmBox('Remove sent footage?', `The uploaded copy "${branch.slice(2)}" is deleted from GitHub. Your phone's own clips stay. This can't be undone.`, 'Remove', async () => { try { await inbox.removeSent(branch); } catch (e) { toast(e.message); } refreshInbox(); }) }, 'Remove uploaded footage'),
+    h('button', { class: 'ghost', onclick: closeModal }, 'Done'));
 }
 function settings() {
   const c = inbox.cfg();
   const o = h('input', { class: 'field', value: c.owner || 'bekfa34-cmd', autocapitalize: 'off' }), r = h('input', { class: 'field', value: c.repo || 'cutfold-inbox', autocapitalize: 'off' });
   const t = h('input', { class: 'field', type: 'password', value: c.token || '', placeholder: 'github_pat_…', autocomplete: 'off' });
   modal(h('h3', {}, 'Claude inbox'),
-    h('p', { class: 'muted' }, 'Paste a fine-grained GitHub token with read-only Contents access to your private inbox repo only. It stays on this phone.'),
+    h('p', { class: 'muted' }, 'Paste a fine-grained GitHub token with Contents: Read and write, for your private inbox repo only. It stays on this phone.'),
     h('label', {}, 'Owner', o), h('label', {}, 'Repo', r), h('label', {}, 'Token', t),
     h('button', { class: 'primary', onclick: () => { inbox.saveCfg({ owner: o.value.trim(), repo: r.value.trim(), token: t.value.trim() }); closeModal(); refreshInbox(); } }, 'Save'),
     h('p', { class: 'muted sm' }, `Cutfold ${VERSION}`));
 }
 $('#btn-new').onclick = newProject;
+$('#btn-send').onclick = sendFootage;
 $('#btn-settings').onclick = settings;
 
 // ---------- editor ----------
@@ -212,7 +253,7 @@ function renderTL() {
   $('#tr-main').replaceChildren(...p.clips.flatMap((c, i) => [item('main', c), i > 0 ? h('button', {
     class: 'tr-btn' + (c._td ? ' on' : ''), style: `left:${(c.start + (c._td || 0) / 2) * zoom}px`, 'aria-label': 'Transition',
     onclick: e => { e.stopPropagation(); select({ kind: 'main', id: c.id }); openSheet('Transition'); },
-  }, '⇄') : null]), h('button', { class: 'add-btn', style: `left:${dur * zoom + 10}px`, onclick: e => { e.stopPropagation(); addClips(); }, 'aria-label': 'Add clips' }, '+'));
+  }, '⇄') : []].flat()), h('button', { class: 'add-btn', style: `left:${dur * zoom + 10}px`, onclick: e => { e.stopPropagation(); addClips(); }, 'aria-label': 'Add clips' }, '+'));
   $('#tr-ov').replaceChildren(...p.overlays.map(o => item('ov', o)));
   $('#tr-text').replaceChildren(...p.texts.map(x => item('text', x)));
   $('#tr-au').replaceChildren(...p.audio.map(a => item('au', a)));
